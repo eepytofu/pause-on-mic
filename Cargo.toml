@@ -1,0 +1,44 @@
+[package]
+name = "pause-on-mic"
+version = "0.1.0"
+edition = "2024"
+description = "Windows tray utility that pauses or ducks playing media while any microphone is active"
+license = "MIT"
+repository = "https://github.com/eepytofu/pause-on-mic"
+
+[dependencies]
+windows = { version = "0.101.0", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Media_Control",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Security",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "0.101.0"
+windows-future = "0.101.0"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
