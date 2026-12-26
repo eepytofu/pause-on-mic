@@ -1,4 +1,4 @@
-# <img src="assets/app.png" width="32" height="32" align="absmiddle" alt=""> pause-on-mic
+# <img src="assets/app.png" width="64" height="64" align="absmiddle" alt=""> pause-on-mic
 
 Tiny Windows system-tray utility that pauses or ducks playing media whenever any microphone is active, then restores it when recording stops.
 
