@@ -1,6 +1,6 @@
 [package]
 name = "pause-on-mic"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Windows tray utility that pauses or ducks playing media while any microphone is active"
 license = "MIT"
