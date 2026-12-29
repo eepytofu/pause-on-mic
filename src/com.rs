@@ -14,6 +14,7 @@ use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantCle
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize, STGM_READ,
 };
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_DWORD,
     REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
@@ -23,7 +24,7 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::System::Variant::VT_LPWSTR;
-use windows::core::{Error, GUID, PCWSTR, PWSTR, Result};
+use windows::core::{Error, GUID, PCSTR, PCWSTR, PWSTR, Result};
 
 /// Standard `PKEY_Device_FriendlyName` (`{a45c254e-df1c-4efd-8020-67d146a850e0}`, pid 14).
 const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
@@ -125,13 +126,22 @@ pub fn to_wide_null(s: &str) -> Vec<u16> {
 /// Identity metadata queried for a Windows process ID.
 #[derive(Debug, Clone, Default)]
 pub struct ProcessInfo {
-    pub pid: u32,
+    pid: u32,
     pub exe_name: Option<String>,
     pub aumid: Option<String>,
 }
 
 impl ProcessInfo {
     pub fn query(pid: u32) -> Self {
+        Self::query_inner(pid, true)
+    }
+
+    /// Queries only the executable filename (skipping packaged AUMID lookup).
+    pub fn query_exe_only(pid: u32) -> Self {
+        Self::query_inner(pid, false)
+    }
+
+    fn query_inner(pid: u32, include_aumid: bool) -> Self {
         if pid == 0 {
             return Self {
                 pid,
@@ -156,7 +166,11 @@ impl ProcessInfo {
             .as_deref()
             .and_then(|p| Path::new(p).file_name())
             .map(|n| n.to_string_lossy().into_owned());
-        let aumid = query_process_aumid(handle.0);
+        let aumid = if include_aumid {
+            query_process_aumid(handle.0)
+        } else {
+            None
+        };
 
         Self {
             pid,
@@ -172,6 +186,35 @@ impl ProcessInfo {
             format!("pid:{}", self.pid)
         }
     }
+}
+
+/// Returns true on Windows 10 1903 (build 18362) or newer, checked via `ntdll!RtlGetNtVersionNumbers`.
+pub fn is_win10_1903_or_newer() -> bool {
+    type RtlGetNtVersionNumbersFn = unsafe extern "system" fn(*mut u32, *mut u32, *mut u32);
+
+    let ntdll_w = to_wide_null("ntdll.dll");
+    // SAFETY: `ntdll.dll` is always mapped into every Win32 process.
+    let Ok(module) = (unsafe { GetModuleHandleW(PCWSTR(ntdll_w.as_ptr())) }) else {
+        return false;
+    };
+    // SAFETY: Querying standard `ntdll.dll` export `RtlGetNtVersionNumbers`.
+    let Some(proc_addr) =
+        (unsafe { GetProcAddress(module, PCSTR(c"RtlGetNtVersionNumbers".as_ptr().cast())) })
+    else {
+        return false;
+    };
+    // SAFETY: `RtlGetNtVersionNumbers` takes three `u32` out pointers with the `system` ABI.
+    let rtl_get_version: RtlGetNtVersionNumbersFn = unsafe { std::mem::transmute(proc_addr) };
+
+    let mut major = 0u32;
+    let mut minor = 0u32;
+    let mut build = 0u32;
+    // SAFETY: Valid mutable pointers to stack `u32`s.
+    unsafe {
+        rtl_get_version(&mut major, &mut minor, &mut build);
+    }
+    let build_number = build & 0x0FFF_FFFF;
+    major > 10 || (major == 10 && build_number >= 18362)
 }
 
 fn query_process_image_path(handle: HANDLE) -> Option<String> {
@@ -268,17 +311,19 @@ pub fn device_friendly_name(device: &IMMDevice, fallback_id: &str) -> String {
 }
 
 /// Looks up `Software\Classes\AppUserModelId\<aumid>` in HKCU/HKLM to recover an
-/// associated `.exe` filename from `IconUri` (used by Firefox, LibreWolf, Electron apps).
+/// associated `.exe` filename from `IconUri` or `IconResource` (used by Firefox, LibreWolf, Electron apps).
 pub fn resolve_aumid_registry_exe(aumid: &str) -> Option<String> {
     if aumid.is_empty() || aumid.contains('\\') {
         return None;
     }
     let subkey = format!("Software\\Classes\\AppUserModelId\\{aumid}");
     for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
-        if let Some(icon_uri) = read_reg_string(root, &subkey, "IconUri")
-            && let Some(exe) = extract_exe_from_icon_uri(&icon_uri)
-        {
-            return Some(exe);
+        for value_name in ["IconUri", "IconResource"] {
+            if let Some(icon_uri) = read_reg_string(root, &subkey, value_name)
+                && let Some(exe) = extract_exe_from_icon_uri(&icon_uri)
+            {
+                return Some(exe);
+            }
         }
     }
     None
@@ -399,6 +444,7 @@ pub fn read_reg_dword(root: HKEY, subkey: &str, value_name: &str) -> Option<u32>
     let key = OwnedHkey(raw_key);
 
     let val_w = to_wide_null(value_name);
+    let mut reg_type = REG_VALUE_TYPE::default();
     let mut data = 0u32;
     let mut byte_len = u32::try_from(std::mem::size_of::<u32>()).ok()?;
     // SAFETY: `data` is a 4-byte aligned buffer matching `byte_len`.
@@ -407,12 +453,12 @@ pub fn read_reg_dword(root: HKEY, subkey: &str, value_name: &str) -> Option<u32>
             key.0,
             PCWSTR(val_w.as_ptr()),
             None,
-            None,
+            Some(&mut reg_type),
             Some(ptr::addr_of_mut!(data).cast()),
             Some(&mut byte_len),
         )
     };
-    if err == ERROR_SUCCESS {
+    if err == ERROR_SUCCESS && reg_type == REG_DWORD && byte_len == 4 {
         Some(data)
     } else {
         None

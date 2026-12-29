@@ -9,7 +9,7 @@ Windows privacy-registry tools miss apps (especially Electron/Chromium apps) tha
 ## Modes
 
 - **Pause** (default): pauses playing media via Windows SMTC and resumes only what it paused when the mic closes.
-- **Duck**: lowers playing media while a mic is active (10%, 20%, 35%, or 50% from the tray menu) and fades it back up when recording stops.
+- **Duck**: lowers playing media while a mic is active (10%, 20%, 35%, or 50% from the tray menu) and fades it back up when recording stops. If the playing media shares a browser or app process with the active mic, pauses that media session instead so call audio stays at full volume.
 
 ## Non-goals
 
@@ -30,6 +30,7 @@ Download `pause-on-mic-x64.exe` from [Releases](https://github.com/eepytofu/paus
 - `--probe`: print active capture devices, SMTC media sessions, and matched render sessions, then exit.
 - `--verbose`: log timestamped state transitions to the attached console.
 - `--version`: print version and exit.
+- `--help`: print CLI usage and exit.
 
 ## Build from source
 

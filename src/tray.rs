@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::mem::size_of;
 use std::ptr;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -8,8 +9,11 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HGDIOBJ, SelectObject,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     Shell_NotifyIconW, ShellExecuteW,
@@ -18,19 +22,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuRadioItem, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
     DI_NORMAL, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
     DrawIconEx, GWLP_USERDATA, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
-    HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, MENUITEMINFOW, MF_BYCOMMAND,
-    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MIIM_BITMAP, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON,
-    SW_SHOWNORMAL, SetForegroundWindow, SetMenuItemInfoW, SetWindowLongPtrW, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
-    WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    HICON, ICONINFO, IMAGE_ICON, IsWindow, LR_DEFAULTCOLOR, LoadImageW, MENUITEMINFOW,
+    MF_BYCOMMAND, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MIIM_BITMAP, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON,
+    SM_CYSMICON, SW_SHOWNORMAL, SetForegroundWindow, SetMenuItemInfoW, SetWindowLongPtrW,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
+    WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION,
+    WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{PCSTR, PCWSTR, Result};
 
 use crate::com::{
-    delete_reg_value, read_reg_binary, read_reg_dword, read_reg_string, to_wide_null,
-    write_reg_dword, write_reg_string,
+    delete_reg_value, is_win10_1903_or_newer, read_reg_binary, read_reg_dword, read_reg_string,
+    to_wide_null, write_reg_dword, write_reg_string,
 };
 use crate::engine::{
     ActionMode, ControllerHandle, DEFAULT_DUCK_PERCENT, TrayStatus, clamp_duck_percent,
@@ -115,29 +120,40 @@ struct UxThemeProcs {
     flush_menu_themes: Option<FlushMenuThemesFn>,
 }
 
-/// Loads `uxtheme.dll` at most once per process and caches ordinals 135 (`SetPreferredAppMode`)
-/// and 136 (`FlushMenuThemes`) so repeated `WM_SETTINGCHANGE` events never leak module refcounts.
+/// Loads `uxtheme.dll` from `System32` at most once per process on Windows 10 1903+ (build >= 18362)
+/// and caches undocumented ordinals 135 (`SetPreferredAppMode`) and 136 (`FlushMenuThemes`) so
+/// repeated `WM_SETTINGCHANGE` events never leak module refcounts or load a planted local DLL.
 fn uxtheme_procs() -> &'static UxThemeProcs {
     static PROCS: OnceLock<UxThemeProcs> = OnceLock::new();
     PROCS.get_or_init(|| {
+        if !is_win10_1903_or_newer() {
+            return UxThemeProcs {
+                set_preferred_app_mode: None,
+                flush_menu_themes: None,
+            };
+        }
         let dll_w = to_wide_null("uxtheme.dll");
-        // SAFETY: Loading standard Windows system library `uxtheme.dll` once for process lifetime.
-        let Ok(module) = (unsafe { LoadLibraryW(PCWSTR(dll_w.as_ptr())) }) else {
+        // SAFETY: Loading `uxtheme.dll` strictly from `System32` once for process lifetime.
+        let Ok(module) =
+            (unsafe { LoadLibraryExW(PCWSTR(dll_w.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) })
+        else {
             return UxThemeProcs {
                 set_preferred_app_mode: None,
                 flush_menu_themes: None,
             };
         };
-        // SAFETY: Querying documented Windows 10/11 uxtheme ordinal 135 (`SetPreferredAppMode`).
+        // SAFETY: Gated on Windows 10 build >= 18362 above, where undocumented uxtheme ordinal 135
+        // is `SetPreferredAppMode(i32) -> i32`.
         let set_preferred_app_mode =
             unsafe { GetProcAddress(module, PCSTR(ptr::without_provenance(135))) }.map(|p| {
-                // SAFETY: Non-null function pointer matching `SetPreferredAppMode`'s ABI.
+                // SAFETY: Non-null function pointer matching `SetPreferredAppMode`'s ABI on build >= 18362.
                 unsafe { std::mem::transmute::<_, SetPreferredAppModeFn>(p) }
             });
-        // SAFETY: Querying documented Windows 10/11 uxtheme ordinal 136 (`FlushMenuThemes`).
+        // SAFETY: Gated on Windows 10 build >= 18362 above, where undocumented uxtheme ordinal 136
+        // is `FlushMenuThemes()`.
         let flush_menu_themes =
             unsafe { GetProcAddress(module, PCSTR(ptr::without_provenance(136))) }.map(|p| {
-                // SAFETY: Non-null function pointer matching `FlushMenuThemes`'s ABI.
+                // SAFETY: Non-null function pointer matching `FlushMenuThemes`'s ABI on build >= 18362.
                 unsafe { std::mem::transmute::<_, FlushMenuThemesFn>(p) }
             });
         UxThemeProcs {
@@ -213,13 +229,36 @@ impl Drop for OwnedBitmap {
     }
 }
 
+fn window_dpi(hwnd: HWND) -> u32 {
+    // SAFETY: Querying live PerMonitorV2 DPI for our own window handle; falls back to 96 on 0.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 { 96 } else { dpi }
+}
+
+fn small_icon_metrics_for_dpi(dpi: u32) -> (i32, i32) {
+    // SAFETY: `GetSystemMetricsForDpi` returns live per-DPI small icon dimensions under PerMonitorV2.
+    let cx = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) };
+    // SAFETY: `GetSystemMetricsForDpi` returns live per-DPI small icon dimensions under PerMonitorV2.
+    let cy = unsafe { GetSystemMetricsForDpi(SM_CYSMICON, dpi) };
+    let cx = if cx > 0 {
+        cx
+    } else {
+        // SAFETY: Standard system metric fallback.
+        unsafe { GetSystemMetrics(SM_CXSMICON) }
+    };
+    let cy = if cy > 0 {
+        cy
+    } else {
+        // SAFETY: Standard system metric fallback.
+        unsafe { GetSystemMetrics(SM_CYSMICON) }
+    };
+    (cx.clamp(16, 64), cy.clamp(16, 64))
+}
+
 /// Renders the embedded application icon (resource ID 1) into a 32-bpp ARGB bitmap sized
-/// for Win32 popup menu items (`MIIM_BITMAP`).
-fn load_menu_app_bitmap(hinstance: HINSTANCE) -> Option<OwnedBitmap> {
-    // SAFETY: Querying standard small-icon dimensions for the current DPI.
-    let cx = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
-    // SAFETY: Querying standard small-icon dimensions for the current DPI.
-    let cy = unsafe { GetSystemMetrics(SM_CYSMICON) }.max(16);
+/// for Win32 popup menu items (`MIIM_BITMAP`) at the given DPI.
+fn load_menu_app_bitmap(hinstance: HINSTANCE, dpi: u32) -> Option<Rc<OwnedBitmap>> {
+    let (cx, cy) = small_icon_metrics_for_dpi(dpi);
 
     // SAFETY: Resource ID 1 is embedded by `build.rs` (`1 ICON "assets/app.ico"`).
     let raw_icon = unsafe {
@@ -268,18 +307,35 @@ fn load_menu_app_bitmap(hinstance: HINSTANCE) -> Option<OwnedBitmap> {
         let _ = DeleteDC(dc);
     }
 
-    Some(owned_bmp)
+    Some(Rc::new(owned_bmp))
+}
+
+struct WindowGuard(HWND);
+
+impl Drop for WindowGuard {
+    fn drop(&mut self) {
+        // SAFETY: Only destroy if the window is still live (not already destroyed via WM_DESTROY).
+        if unsafe { IsWindow(Some(self.0)) }.as_bool() {
+            // SAFETY: Destroying the hidden tray window owned by this thread.
+            let _ = unsafe { DestroyWindow(self.0) };
+        }
+    }
+}
+
+fn tray_icon_size_for_dpi(dpi: u32) -> i32 {
+    small_icon_metrics_for_dpi(dpi).0
 }
 
 struct IconSet {
     light_taskbar: bool,
+    icon_size: i32,
     watching: OwnedIcon,
     active: OwnedIcon,
     disabled: OwnedIcon,
 }
 
 impl IconSet {
-    fn build(light_taskbar: bool) -> Result<Self> {
+    fn build(light_taskbar: bool, icon_size: i32) -> Result<Self> {
         let fg: [u8; 3] = if light_taskbar {
             [32, 34, 38]
         } else {
@@ -295,9 +351,10 @@ impl IconSet {
 
         Ok(Self {
             light_taskbar,
-            watching: create_tray_icon(fg, None, false)?,
-            active: create_tray_icon(fg, Some(accent), false)?,
-            disabled: create_tray_icon(muted_fg, None, true)?,
+            icon_size,
+            watching: create_tray_icon(icon_size, fg, None, false)?,
+            active: create_tray_icon(icon_size, fg, Some(accent), false)?,
+            disabled: create_tray_icon(icon_size, muted_fg, None, true)?,
         })
     }
 
@@ -307,13 +364,14 @@ impl IconSet {
             TrayStatus::MicActiveNoMedia { .. }
             | TrayStatus::Paused { .. }
             | TrayStatus::Ducked { .. } => self.active.0,
-            TrayStatus::Disabled => self.disabled.0,
+            TrayStatus::Disabled | TrayStatus::Unavailable => self.disabled.0,
         }
     }
 }
 
 struct TrayState {
     hwnd: HWND,
+    hinstance: HINSTANCE,
     taskbar_created_msg: u32,
     shared_status: Arc<Mutex<TrayStatus>>,
     controller: Option<ControllerHandle>,
@@ -321,7 +379,7 @@ struct TrayState {
     mode: ActionMode,
     duck_percent: u32,
     icons: IconSet,
-    menu_icon: Option<OwnedBitmap>,
+    menu_icon: Option<Rc<OwnedBitmap>>,
     icon_added: bool,
 }
 
@@ -374,11 +432,18 @@ impl TrayState {
         self.icon_added = false;
     }
 
-    fn refresh_theme(&mut self) {
-        flush_menu_themes();
+    fn refresh_theme_and_dpi(&mut self, flush_themes: bool, dpi_override: Option<u32>) {
+        if flush_themes {
+            flush_menu_themes();
+        }
         let light = system_uses_light_taskbar();
-        if light != self.icons.light_taskbar
-            && let Ok(new_icons) = IconSet::build(light)
+        let dpi = dpi_override.unwrap_or_else(|| window_dpi(self.hwnd));
+        let size = tray_icon_size_for_dpi(dpi);
+        if size != self.icons.icon_size {
+            self.menu_icon = load_menu_app_bitmap(self.hinstance, dpi);
+        }
+        if (light != self.icons.light_taskbar || size != self.icons.icon_size)
+            && let Ok(new_icons) = IconSet::build(light, size)
         {
             self.icons = new_icons;
             self.add_or_update_icon(false);
@@ -457,14 +522,15 @@ fn show_context_menu(
     enabled: bool,
     mode: ActionMode,
     duck_percent: u32,
-    menu_icon: Option<HBITMAP>,
+    menu_icon: Option<Rc<OwnedBitmap>>,
 ) {
     let startup_on = is_startup_enabled();
     let duck_submenu_label = format!("Duck volume ({duck_percent}%)");
 
     // SAFETY: Standard Win32 popup menu construction and tracking on the UI thread.
     // Called without holding any `RefCell` borrow because `TrackPopupMenu` runs a nested
-    // modal message loop that re-enters `window_proc`.
+    // modal message loop that re-enters `window_proc`. Holding `Rc<OwnedBitmap>` keeps the
+    // `HBITMAP` alive until after `DestroyMenu` even if `WM_DPICHANGED` replaces `state.menu_icon`.
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
             return;
@@ -478,11 +544,11 @@ fn show_context_menu(
         let quit_w = to_wide_null("Quit");
 
         let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_REPO, PCWSTR(app_w.as_ptr()));
-        if let Some(bmp) = menu_icon {
+        if let Some(bmp) = menu_icon.as_deref() {
             let mii = MENUITEMINFOW {
                 cbSize: u32::try_from(size_of::<MENUITEMINFOW>()).unwrap_or(0),
                 fMask: MIIM_BITMAP,
-                hbmpItem: bmp,
+                hbmpItem: bmp.0,
                 ..Default::default()
             };
             let _ = SetMenuItemInfoW(menu, CMD_OPEN_REPO as u32, false, &mii);
@@ -622,17 +688,24 @@ where
         )?
     };
 
+    let window_guard = WindowGuard(hwnd);
+
     let taskbar_msg_name = to_wide_null("TaskbarCreated");
     // SAFETY: Valid NUL-terminated UTF-16 message name.
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(PCWSTR(taskbar_msg_name.as_ptr())) };
 
-    let icons = IconSet::build(system_uses_light_taskbar())?;
-    let menu_icon = load_menu_app_bitmap(hinstance);
+    let initial_dpi = window_dpi(hwnd);
+    let icons = IconSet::build(
+        system_uses_light_taskbar(),
+        tray_icon_size_for_dpi(initial_dpi),
+    )?;
+    let menu_icon = load_menu_app_bitmap(hinstance, initial_dpi);
     let notifier = TrayNotifier::new(hwnd);
-    let controller = start_controller(notifier).map_err(|_| windows::core::Error::from_thread())?;
+    let controller = start_controller(notifier).map_err(windows::core::Error::from)?;
 
     let mut initial_state = TrayState {
         hwnd,
+        hinstance,
         taskbar_created_msg,
         shared_status,
         controller: Some(controller),
@@ -666,10 +739,12 @@ where
         }
     }
 
-    // SAFETY: Reclaiming the `RefCell<TrayState>` pointer after the message loop exits;
-    // `WM_NCDESTROY` already cleared `GWLP_USERDATA` if the window was destroyed.
+    // SAFETY: Detach `GWLP_USERDATA` only if `hwnd` is still valid (e.g. external `WM_QUIT`
+    // without `WM_DESTROY`), then reclaim the `RefCell<TrayState>` box.
     let state_cell = unsafe {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        if IsWindow(Some(hwnd)).as_bool() {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        }
         Box::from_raw(state_ptr)
     };
     let mut state = state_cell.into_inner();
@@ -677,8 +752,20 @@ where
     if let Some(ctrl) = state.controller.take() {
         ctrl.shutdown();
     }
+    drop(window_guard);
 
     Ok(())
+}
+
+fn is_theme_setting_change(lparam: LPARAM) -> bool {
+    if lparam.0 == 0 {
+        return true;
+    }
+    let ptr = PCWSTR(lparam.0 as *const u16);
+    // SAFETY: Windows passes either null or a NUL-terminated UTF-16 setting name in `lParam`.
+    unsafe { ptr.to_string() }
+        .map(|s| s.eq_ignore_ascii_case("ImmersiveColorSet"))
+        .unwrap_or(false)
 }
 
 unsafe extern "system" fn window_proc(
@@ -699,6 +786,7 @@ unsafe extern "system" fn window_proc(
         if msg == taskbar_msg && taskbar_msg != 0 {
             if let Ok(mut state) = cell.try_borrow_mut() {
                 state.icon_added = false;
+                state.refresh_theme_and_dpi(false, None);
                 state.add_or_update_icon(true);
             }
             return LRESULT(0);
@@ -713,7 +801,7 @@ unsafe extern "system" fn window_proc(
                             s.enabled,
                             s.mode,
                             s.duck_percent,
-                            s.menu_icon.as_ref().map(|b| b.0),
+                            s.menu_icon.as_ref().map(Rc::clone),
                         )
                     });
                     if let Some((menu_hwnd, enabled, mode, duck_percent, menu_icon)) = snapshot {
@@ -729,8 +817,17 @@ unsafe extern "system" fn window_proc(
                 return LRESULT(0);
             }
             WM_SETTINGCHANGE => {
+                if is_theme_setting_change(lparam)
+                    && let Ok(mut state) = cell.try_borrow_mut()
+                {
+                    state.refresh_theme_and_dpi(true, None);
+                }
+                return LRESULT(0);
+            }
+            WM_DPICHANGED => {
+                let new_dpi = u32::try_from(wparam.0 & 0xFFFF).ok().filter(|&d| d > 0);
                 if let Ok(mut state) = cell.try_borrow_mut() {
-                    state.refresh_theme();
+                    state.refresh_theme_and_dpi(false, new_dpi);
                 }
                 return LRESULT(0);
             }
@@ -808,6 +905,7 @@ fn format_tooltip(status: &TrayStatus) -> String {
             }
         }
         TrayStatus::Disabled => "pause-on-mic (Disabled)".to_owned(),
+        TrayStatus::Unavailable => "pause-on-mic (Audio unavailable)".to_owned(),
     }
 }
 
@@ -834,7 +932,7 @@ fn startup_disabled_by_override(bytes: Option<&[u8]>) -> bool {
 }
 
 fn startup_command() -> Result<String> {
-    let exe = std::env::current_exe().map_err(|_| windows::core::Error::from_thread())?;
+    let exe = std::env::current_exe().map_err(windows::core::Error::from)?;
     Ok(format!("\"{}\"", exe.display()))
 }
 
@@ -853,22 +951,25 @@ fn set_startup_enabled(enable: bool) -> Result<()> {
         delete_reg_value(HKEY_CURRENT_USER, STARTUP_APPROVED_PATH, RUN_VALUE_NAME);
     } else {
         delete_reg_value(HKEY_CURRENT_USER, RUN_KEY_PATH, RUN_VALUE_NAME);
+        delete_reg_value(HKEY_CURRENT_USER, STARTUP_APPROVED_PATH, RUN_VALUE_NAME);
     }
     Ok(())
 }
 
-/// Renders a crisp anti-aliased 32x32 BGRA tray icon directly in memory (zero `.ico` assets).
+/// Renders a crisp anti-aliased BGRA tray icon directly at the requested DPI icon size.
 fn create_tray_icon(
+    size: i32,
     fg: [u8; 3],
     accent_dot: Option<[u8; 3]>,
     strikethrough: bool,
 ) -> Result<OwnedIcon> {
-    const SIZE: i32 = 32;
+    let size = size.clamp(16, 64);
+    let size_usize = size as usize;
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: u32::try_from(size_of::<BITMAPINFOHEADER>()).unwrap_or(0),
-            biWidth: SIZE,
-            biHeight: -SIZE, // Top-down DIB
+            biWidth: size,
+            biHeight: -size, // Top-down DIB
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -878,7 +979,7 @@ fn create_tray_icon(
     };
 
     let mut bits_ptr: *mut core::ffi::c_void = ptr::null_mut();
-    // SAFETY: Creating a 32x32 32-bpp top-down DIB section; `bits_ptr` receives pixel storage.
+    // SAFETY: Creating a `size`x`size` 32-bpp top-down DIB section; `bits_ptr` receives pixel storage.
     let color_bmp: HBITMAP =
         unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)? };
     if bits_ptr.is_null() {
@@ -887,16 +988,18 @@ fn create_tray_icon(
         return Err(windows::core::Error::from_thread());
     }
 
-    // SAFETY: `CreateDIBSection` allocated `SIZE * SIZE * 4` writable BGRA bytes.
+    // SAFETY: `CreateDIBSection` allocated `size * size * 4` writable BGRA bytes.
     let pixels = unsafe {
-        std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), (SIZE * SIZE * 4) as usize)
+        std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), size_usize * size_usize * 4)
     };
-    render_glyph_bgra(pixels, SIZE as usize, fg, accent_dot, strikethrough);
+    render_glyph_bgra(pixels, size_usize, fg, accent_dot, strikethrough);
 
-    let mask_bytes = vec![0u8; ((SIZE / 8) * SIZE) as usize];
-    // SAFETY: Valid 1-bpp 32x32 mask buffer.
+    // 1-bpp `CreateBitmap` scanlines must be padded to a 16-bit (2-byte) boundary (e.g. 20px/28px DPI).
+    let mask_stride = size_usize.div_ceil(16) * 2;
+    let mask_bytes = vec![0u8; mask_stride * size_usize];
+    // SAFETY: Valid 1-bpp `size`x`size` mask buffer with WORD-aligned scanlines.
     let mask_bmp: HBITMAP =
-        unsafe { CreateBitmap(SIZE, SIZE, 1, 1, Some(mask_bytes.as_ptr().cast())) };
+        unsafe { CreateBitmap(size, size, 1, 1, Some(mask_bytes.as_ptr().cast())) };
 
     let icon_info = ICONINFO {
         fIcon: true.into(),
@@ -917,8 +1020,8 @@ fn create_tray_icon(
     icon.map(OwnedIcon)
 }
 
-/// Draws the Quiet Wave (`· || ·`) glyph sized to native Windows 11 tray bounds (y=4..28 on 32x32).
-/// Outer wave ticks glow terracotta while a mic is active; disabled adds a knocked-out diagonal slash.
+/// Draws the Quiet Wave (`· || ·`) glyph scaled cleanly to any square DPI size from a 32x32 design
+/// grid (y=4..28). Outer wave ticks glow terracotta while a mic is active; disabled adds a diagonal slash.
 fn render_glyph_bgra(
     buf: &mut [u8],
     size: usize,
@@ -944,21 +1047,27 @@ fn render_glyph_bgra(
         0.55_f32
     };
 
+    let scale = 32.0 / (size.max(1) as f32);
+    // Use exact half-pixel SDF coverage (`0.5 - d / scale`) so small DPI icons (16px/20px)
+    // keep crisp separation between the two pause bars instead of blooming inward.
+    let aa = 0.5 * scale;
+    let halo_width = 1.4 * scale;
+
     for y in 0..size {
         for x in 0..size {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
+            let px = (x as f32 + 0.5) * scale;
+            let py = (y as f32 + 0.5) * scale;
 
             let mut bar_a = 0.0_f32;
             for (cx, y0, y1, r) in pause_bars {
                 let d = sdf_capsule(px, py, cx, y0, cx, y1, r);
-                bar_a = bar_a.max((0.75 - d).clamp(0.0, 1.0));
+                bar_a = bar_a.max(((aa - d) / scale).clamp(0.0, 1.0));
             }
 
             let mut tick_a = 0.0_f32;
             for (cx, y0, y1, r) in wave_ticks {
                 let d = sdf_capsule(px, py, cx, y0, cx, y1, r);
-                tick_a = tick_a.max((0.75 - d).clamp(0.0, 1.0));
+                tick_a = tick_a.max(((aa - d) / scale).clamp(0.0, 1.0));
             }
             tick_a *= tick_opacity;
 
@@ -971,11 +1080,11 @@ fn render_glyph_bgra(
             if strikethrough {
                 let d_slash = sdf_capsule(px, py, 3.5, 28.5, 28.5, 3.5, 1.85);
                 // Knock out a thin halo behind the slash so it reads crisply at 16px scale.
-                let halo = (1.6 - d_slash).clamp(0.0, 1.0);
+                let halo = ((halo_width - d_slash) / scale).clamp(0.0, 1.0);
                 if halo > 0.0 {
                     alpha *= 1.0 - halo;
                 }
-                let slash_a = (0.75 - d_slash).clamp(0.0, 1.0);
+                let slash_a = ((aa - d_slash) / scale).clamp(0.0, 1.0);
                 if slash_a > alpha {
                     alpha = slash_a;
                     color = fg;
@@ -1045,5 +1154,33 @@ mod tests {
         // Diagonal slash hits exact center gap (16, 16) in disabled state, unlike watching.
         assert_eq!(watching[(16 * 32 + 16) * 4 + 3], 0);
         assert_eq!(disabled[(16 * 32 + 16) * 4 + 3], 255);
+    }
+
+    #[test]
+    fn quiet_wave_tray_glyph_scales_cleanly_across_dpi_sizes() {
+        let fg = [242, 244, 248];
+        let accent = [229, 122, 84];
+        for size in [16usize, 20, 24, 28, 32, 48] {
+            let mut active = vec![0u8; size * size * 4];
+            render_glyph_bgra(&mut active, size, fg, Some(accent), false);
+            // Left pause bar at x=37.5%, y=50% should stay opaque across all DPI scales.
+            let bx = (size * 3) / 8;
+            let by = size / 2;
+            let bar_a = active[(by * size + bx) * 4 + 3];
+            assert!(
+                bar_a >= 240,
+                "expected opaque bar at size={size}, got {bar_a}"
+            );
+            // Center gap stays clearly open (<= 35% edge AA at 16px, fully transparent at >= 24px).
+            let gap_a = active[(by * size + size / 2) * 4 + 3];
+            if size >= 24 {
+                assert_eq!(gap_a, 0, "expected transparent center gap at size={size}");
+            } else {
+                assert!(
+                    gap_a < 95,
+                    "expected open center gap at size={size}, got alpha={gap_a}"
+                );
+            }
+        }
     }
 }

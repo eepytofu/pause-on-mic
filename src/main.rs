@@ -6,13 +6,18 @@ mod engine;
 mod media;
 mod tray;
 
+use std::collections::HashSet;
 use std::io::{self, Write};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+use windows::Win32::System::LibraryLoader::{
+    LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::core::PCWSTR;
 
@@ -23,25 +28,112 @@ use crate::media::{SmtcController, find_render_volumes_for_aumids, probe_render_
 
 const SINGLE_INSTANCE_MUTEX: &str = r"Local\pause-on-mic-single-instance-v1";
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let probe_mode = args.iter().any(|a| a == "--probe");
-    let verbose = args.iter().any(|a| a == "--verbose" || a == "-v");
-    let version_mode = args.iter().any(|a| a == "--version" || a == "-V");
-    let cli_mode = parse_mode_arg(&args);
-    let cli_duck_percent = parse_duck_level_arg(&args);
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CliOptions {
+    help: bool,
+    version: bool,
+    probe: bool,
+    verbose: bool,
+    mode: Option<ActionMode>,
+    duck_percent: Option<u32>,
+}
 
-    if probe_mode || verbose || version_mode {
+fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
+    let mut opts = CliOptions::default();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--help" | "-h" => opts.help = true,
+            "--version" | "-V" => opts.version = true,
+            "--probe" => opts.probe = true,
+            "--verbose" | "-v" => opts.verbose = true,
+            "--mode" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --mode (expected pause|duck)".to_owned())?;
+                opts.mode = Some(ActionMode::parse(val).ok_or_else(|| {
+                    format!("invalid --mode value '{val}' (expected pause|duck)")
+                })?);
+            }
+            "--duck-level" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --duck-level (expected 5-90)".to_owned())?;
+                opts.duck_percent = Some(parse_duck_value(val)?);
+            }
+            _ => {
+                if let Some(val) = arg.strip_prefix("--mode=") {
+                    opts.mode = Some(ActionMode::parse(val).ok_or_else(|| {
+                        format!("invalid --mode value '{val}' (expected pause|duck)")
+                    })?);
+                } else if let Some(val) = arg.strip_prefix("--duck-level=") {
+                    opts.duck_percent = Some(parse_duck_value(val)?);
+                } else {
+                    return Err(format!("unknown flag '{arg}' (try --help)"));
+                }
+            }
+        }
+    }
+    Ok(opts)
+}
+
+fn parse_duck_value(raw: &str) -> Result<u32, String> {
+    raw.trim()
+        .trim_end_matches('%')
+        .parse::<u32>()
+        .map(engine::clamp_duck_percent)
+        .map_err(|_| format!("invalid --duck-level value '{raw}' (expected 5-90)"))
+}
+
+fn print_usage(out: &mut impl Write) {
+    let _ = writeln!(
+        out,
+        "pause-on-mic {}\n\
+         Usage: pause-on-mic [OPTIONS]\n\n\
+         Options:\n  \
+           --mode <pause|duck>    Override saved mode for this run\n  \
+           --duck-level <5-90>    Override Duck volume percentage for this run\n  \
+           --probe                Print active capture, SMTC, and render sessions, then exit\n  \
+           -v, --verbose          Log timestamped state transitions to the attached console\n  \
+           -V, --version          Print version and exit\n  \
+           -h, --help             Print this help and exit",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn main() {
+    // Restrict DLL loading to System32 so running the portable binary from Downloads or another
+    // untrusted directory cannot hijack system DLLs like `uxtheme.dll`.
+    // SAFETY: Process-wide loader hardening before any optional DLL or COM object is loaded.
+    let _ = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let opts = match parse_cli_args(&args) {
+        Ok(o) => o,
+        Err(err) => {
+            // SAFETY: Attaching to parent console when invoked from a shell; fails harmlessly if GUI-launched.
+            let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+            let _ = writeln!(io::stderr(), "pause-on-mic: {err}");
+            std::process::exit(2);
+        }
+    };
+
+    if opts.help || opts.probe || opts.verbose || opts.version {
         // SAFETY: Attaching to parent console when invoked from a shell; fails harmlessly if GUI-launched.
         let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     }
 
-    if version_mode {
+    if opts.help {
+        print_usage(&mut io::stdout());
+        return;
+    }
+
+    if opts.version {
         let _ = writeln!(io::stdout(), "pause-on-mic {}", env!("CARGO_PKG_VERSION"));
         return;
     }
 
-    if probe_mode {
+    if opts.probe {
         run_probe();
         return;
     }
@@ -49,13 +141,13 @@ fn main() {
     let _instance_lock = match acquire_single_instance() {
         SingleInstance::Acquired(handle) => handle,
         SingleInstance::AlreadyRunning => {
-            if verbose {
+            if opts.verbose {
                 eprintln!("[pause-on-mic] another instance is already running");
             }
             return;
         }
         SingleInstance::Error(err) => {
-            if verbose {
+            if opts.verbose {
                 eprintln!("[pause-on-mic] failed to create single-instance mutex: {err}");
             }
             return;
@@ -64,10 +156,13 @@ fn main() {
 
     tray::reconcile_startup_path();
 
-    let initial_mode = cli_mode.unwrap_or_else(tray::load_saved_mode);
-    let initial_duck_percent = cli_duck_percent.unwrap_or_else(tray::load_saved_duck_percent);
+    let initial_mode = opts.mode.unwrap_or_else(tray::load_saved_mode);
+    let initial_duck_percent = opts
+        .duck_percent
+        .unwrap_or_else(tray::load_saved_duck_percent);
     let shared_status = Arc::new(Mutex::new(TrayStatus::Watching { mode: initial_mode }));
     let worker_status = Arc::clone(&shared_status);
+    let verbose = opts.verbose;
 
     if let Err(err) = tray::run(
         initial_mode,
@@ -86,38 +181,6 @@ fn main() {
     {
         eprintln!("[pause-on-mic] fatal tray error: {err}");
     }
-}
-
-fn parse_duck_level_arg(args: &[String]) -> Option<u32> {
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        let raw = if arg == "--duck-level" {
-            iter.next().map(String::as_str)
-        } else {
-            arg.strip_prefix("--duck-level=")
-        };
-        if let Some(val) = raw
-            && let Ok(pct) = val.trim().trim_end_matches('%').parse::<u32>()
-        {
-            return Some(engine::clamp_duck_percent(pct));
-        }
-    }
-    None
-}
-
-fn parse_mode_arg(args: &[String]) -> Option<ActionMode> {
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if arg == "--mode"
-            && let Some(val) = iter.next()
-        {
-            return ActionMode::parse(val);
-        }
-        if let Some(val) = arg.strip_prefix("--mode=") {
-            return ActionMode::parse(val);
-        }
-    }
-    None
 }
 
 enum SingleInstance {
@@ -175,16 +238,24 @@ fn run_probe() {
         }
     }
 
-    let mut smtc = SmtcController::new();
+    let mut smtc = SmtcController::new(Arc::new(AtomicBool::new(false)));
     let smtc_sessions = smtc.probe();
+    let empty_pids = HashSet::new();
+    let empty_exes = HashSet::new();
     let _ = writeln!(out, "\n=== SMTC Media Sessions ===");
     if smtc_sessions.is_empty() {
         let _ = writeln!(out, "(none)");
     }
     for s in &smtc_sessions {
-        let matched =
-            find_render_volumes_for_aumids(&enumerator, std::slice::from_ref(&s.aumid), false)
-                .handles;
+        let matched = find_render_volumes_for_aumids(
+            &enumerator,
+            std::slice::from_ref(&s.aumid),
+            false,
+            &empty_pids,
+            &empty_exes,
+            false,
+        )
+        .handles;
         let matched_names: Vec<&str> = matched.iter().map(|m| m.process_name.as_str()).collect();
         let _ = writeln!(
             out,
@@ -217,7 +288,7 @@ mod tests {
         evaluate_debounce, perceptual_gain, step_fade_toward,
     };
     use crate::media::aumid_matches_process;
-    use crate::{parse_duck_level_arg, parse_mode_arg};
+    use crate::{CliOptions, parse_cli_args};
 
     #[test]
     fn aumid_matches_unpackaged_win32_apps() {
@@ -242,11 +313,50 @@ mod tests {
     }
 
     #[test]
-    fn aumid_matches_packaged_and_browser_apps() {
+    fn aumid_matches_packaged_browser_and_reverse_dns_apps() {
         assert!(aumid_matches_process(
             "AppleInc.AppleMusicWin_nzyj5cx40ttqa!App",
             Some("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App"),
             Some("AppleMusic.exe"),
+            None
+        ));
+        // Mismatched packaged identities must not fall through to generic `!App` or exe heuristics.
+        assert!(!aumid_matches_process(
+            "OtherVendor.Player_abc123!App",
+            Some("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App"),
+            Some("app.exe"),
+            None
+        ));
+        assert!(!aumid_matches_process(
+            "OtherVendor.Player_abc123!App",
+            None,
+            Some("app.exe"),
+            None
+        ));
+        // 3-letter packaged exes like VLC / MPV / Zen match family segments.
+        assert!(aumid_matches_process(
+            "VideoLAN.VLC_12345!App",
+            None,
+            Some("vlc.exe"),
+            None
+        ));
+        // Reverse-DNS Squirrel / Electron AUMIDs.
+        assert!(aumid_matches_process(
+            "com.squirrel.TIDAL.TIDAL",
+            None,
+            Some("TIDAL.exe"),
+            None
+        ));
+        assert!(aumid_matches_process(
+            "com.github.th-ch.youtube-music",
+            None,
+            Some("YouTube Music.exe"),
+            None
+        ));
+        assert!(aumid_matches_process(
+            "sh.cider.cider",
+            None,
+            Some("Cider.exe"),
             None
         ));
         assert!(aumid_matches_process(
@@ -330,29 +440,38 @@ mod tests {
     }
 
     #[test]
-    fn action_mode_parses_cli_and_strings() {
+    fn cli_args_parse_last_wins_help_and_reject_invalid() {
         assert_eq!(ActionMode::parse("pause"), Some(ActionMode::Pause));
         assert_eq!(ActionMode::parse("DUCK"), Some(ActionMode::Duck));
         assert_eq!(ActionMode::parse("invalid"), None);
+
+        let parsed = parse_cli_args(&[
+            "--mode".to_owned(),
+            "pause".to_owned(),
+            "--mode=duck".to_owned(),
+            "--duck-level".to_owned(),
+            "35".to_owned(),
+            "--duck-level=2%".to_owned(),
+            "-v".to_owned(),
+        ])
+        .unwrap();
         assert_eq!(
-            parse_mode_arg(&["--mode".to_owned(), "duck".to_owned()]),
-            Some(ActionMode::Duck)
+            parsed,
+            CliOptions {
+                verbose: true,
+                mode: Some(ActionMode::Duck),
+                duck_percent: Some(5),
+                ..CliOptions::default()
+            }
         );
-        assert_eq!(
-            parse_mode_arg(&["--mode=pause".to_owned()]),
-            Some(ActionMode::Pause)
-        );
-        assert_eq!(
-            parse_duck_level_arg(&["--duck-level".to_owned(), "35".to_owned()]),
-            Some(35)
-        );
-        assert_eq!(
-            parse_duck_level_arg(&["--duck-level=2%".to_owned()]),
-            Some(5)
-        );
-        assert_eq!(
-            parse_duck_level_arg(&["--duck-level=99".to_owned()]),
-            Some(90)
-        );
+
+        let clamped_high = parse_cli_args(&["--duck-level=99".to_owned()]).unwrap();
+        assert_eq!(clamped_high.duck_percent, Some(90));
+
+        let help = parse_cli_args(&["-h".to_owned()]).unwrap();
+        assert!(help.help);
+
+        assert!(parse_cli_args(&["--mode".to_owned(), "bad".to_owned()]).is_err());
+        assert!(parse_cli_args(&["--unknown".to_owned()]).is_err());
     }
 }

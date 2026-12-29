@@ -3,15 +3,16 @@ use std::sync::Arc;
 
 use windows::Win32::Foundation::{PROPERTYKEY, S_OK};
 use windows::Win32::Media::Audio::{
-    AUDCLNT_E_DEVICE_INVALIDATED, AudioSessionDisconnectReason, AudioSessionState,
-    AudioSessionStateActive, AudioSessionStateExpired, DEVICE_STATE, DEVICE_STATE_ACTIVE,
-    EDataFlow, ERole, IAudioSessionControl, IAudioSessionControl2, IAudioSessionEvents,
-    IAudioSessionEvents_Impl, IAudioSessionManager2, IAudioSessionNotification,
-    IAudioSessionNotification_Impl, IMMDeviceEnumerator, IMMNotificationClient,
-    IMMNotificationClient_Impl, eCapture,
+    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING, AudioSessionDisconnectReason,
+    AudioSessionState, AudioSessionStateActive, AudioSessionStateExpired, DEVICE_STATE,
+    DEVICE_STATE_ACTIVE, DisconnectReasonDeviceRemoval, DisconnectReasonExclusiveModeOverride,
+    DisconnectReasonFormatChanged, DisconnectReasonServerShutdown, EDataFlow, ERole,
+    IAudioSessionControl, IAudioSessionControl2, IAudioSessionEvents, IAudioSessionEvents_Impl,
+    IAudioSessionManager2, IAudioSessionNotification, IAudioSessionNotification_Impl,
+    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, eCapture,
 };
 use windows::Win32::System::Com::CLSCTX_ALL;
-use windows::core::{BOOL, GUID, Interface, PCWSTR, Ref, Result, implement};
+use windows::core::{BOOL, GUID, HRESULT, Interface, PCWSTR, Ref, Result, implement};
 
 use crate::com::{ProcessInfo, device_friendly_name, take_co_task_mem_pwstr};
 
@@ -22,13 +23,17 @@ use crate::com::{ProcessInfo, device_friendly_name, take_co_task_mem_pwstr};
 #[derive(Debug, Clone)]
 pub enum CaptureSignal {
     DevicesChanged,
+    DeviceInvalidated(String),
     SessionsChanged(String),
+    ServerShutdown,
 }
 
 /// Summary of an actively capturing microphone session.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveCaptureSession {
+    pub pid: u32,
     pub process_name: String,
+    pub exe_name: Option<String>,
 }
 
 /// Diagnostic snapshot of a capture device and its current sessions (for `--probe`).
@@ -49,18 +54,40 @@ pub struct CaptureSessionProbe {
 
 pub type CaptureCallback = Arc<dyn Fn(CaptureSignal) + Send + Sync>;
 
+fn pwstr_to_string(ptr: &PCWSTR) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: Non-null NUL-terminated UTF-16 string supplied by WASAPI callback.
+    let s = unsafe { ptr.to_string().ok()? };
+    if s.is_empty() { None } else { Some(s) }
+}
+
+const HRESULT_RPC_SERVER_UNAVAILABLE: HRESULT = HRESULT(0x8007_06BA_u32 as i32);
+const HRESULT_RPC_CALL_FAILED: HRESULT = HRESULT(0x8007_06BE_u32 as i32);
+
+fn is_audio_service_error(code: HRESULT) -> bool {
+    code == AUDCLNT_E_SERVICE_NOT_RUNNING
+        || code == HRESULT_RPC_SERVER_UNAVAILABLE
+        || code == HRESULT_RPC_CALL_FAILED
+}
+
 #[implement(IMMNotificationClient)]
 struct DeviceNotificationClient {
     on_signal: CaptureCallback,
 }
 
 impl IMMNotificationClient_Impl for DeviceNotificationClient_Impl {
-    fn OnDeviceStateChanged(
-        &self,
-        _pwstrdeviceid: &PCWSTR,
-        _dwnewstate: DEVICE_STATE,
-    ) -> Result<()> {
-        (self.on_signal)(CaptureSignal::DevicesChanged);
+    fn OnDeviceStateChanged(&self, pwstrdeviceid: &PCWSTR, dwnewstate: DEVICE_STATE) -> Result<()> {
+        if dwnewstate != DEVICE_STATE_ACTIVE
+            && let Some(id) = pwstr_to_string(pwstrdeviceid)
+        {
+            // Drop any cached manager for a device that left ACTIVE state, even if it
+            // bounces back to ACTIVE before `EnumAudioEndpoints` runs.
+            (self.on_signal)(CaptureSignal::DeviceInvalidated(id));
+        } else {
+            (self.on_signal)(CaptureSignal::DevicesChanged);
+        }
         Ok(())
     }
 
@@ -69,8 +96,12 @@ impl IMMNotificationClient_Impl for DeviceNotificationClient_Impl {
         Ok(())
     }
 
-    fn OnDeviceRemoved(&self, _pwstrdeviceid: &PCWSTR) -> Result<()> {
-        (self.on_signal)(CaptureSignal::DevicesChanged);
+    fn OnDeviceRemoved(&self, pwstrdeviceid: &PCWSTR) -> Result<()> {
+        if let Some(id) = pwstr_to_string(pwstrdeviceid) {
+            (self.on_signal)(CaptureSignal::DeviceInvalidated(id));
+        } else {
+            (self.on_signal)(CaptureSignal::DevicesChanged);
+        }
         Ok(())
     }
 
@@ -153,8 +184,18 @@ impl IAudioSessionEvents_Impl for SessionEventsClient_Impl {
         Ok(())
     }
 
-    fn OnSessionDisconnected(&self, _disconnectreason: AudioSessionDisconnectReason) -> Result<()> {
-        (self.on_signal)(CaptureSignal::SessionsChanged(self.device_id.clone()));
+    fn OnSessionDisconnected(&self, disconnectreason: AudioSessionDisconnectReason) -> Result<()> {
+        let signal = if disconnectreason == DisconnectReasonServerShutdown {
+            CaptureSignal::ServerShutdown
+        } else if disconnectreason == DisconnectReasonDeviceRemoval
+            || disconnectreason == DisconnectReasonFormatChanged
+            || disconnectreason == DisconnectReasonExclusiveModeOverride
+        {
+            CaptureSignal::DeviceInvalidated(self.device_id.clone())
+        } else {
+            CaptureSignal::SessionsChanged(self.device_id.clone())
+        };
+        (self.on_signal)(signal);
         Ok(())
     }
 }
@@ -178,6 +219,7 @@ struct WatchedCaptureDevice {
     name: String,
     manager: IAudioSessionManager2,
     session_notif: IAudioSessionNotification,
+    sessions_enumerated: bool,
     sessions: HashMap<String, WatchedCaptureSession>,
 }
 
@@ -198,6 +240,7 @@ pub struct CaptureMonitor {
     enumerator: IMMDeviceEnumerator,
     device_client: IMMNotificationClient,
     devices: HashMap<String, WatchedCaptureDevice>,
+    needs_device_resync: bool,
     on_signal: CaptureCallback,
     self_pid: u32,
 }
@@ -218,6 +261,7 @@ impl CaptureMonitor {
             enumerator,
             device_client,
             devices: HashMap::new(),
+            needs_device_resync: false,
             on_signal,
             self_pid: std::process::id(),
         };
@@ -225,34 +269,59 @@ impl CaptureMonitor {
         Ok(monitor)
     }
 
+    /// Drops a single cached device manager so the next `sync_devices` re-activates it if active.
+    pub fn invalidate_device(&mut self, device_id: &str) {
+        if self.devices.remove(device_id).is_some() {
+            self.needs_device_resync = true;
+        }
+    }
+
+    /// Drops every cached device manager (e.g. after `Audiosrv` restart) and schedules re-sync.
+    pub fn invalidate_all_devices(&mut self) {
+        self.devices.clear();
+        self.needs_device_resync = true;
+    }
+
     /// Reconciles watched capture endpoints against currently `DEVICE_STATE_ACTIVE` `eCapture` devices.
     pub fn sync_devices(&mut self) {
         // SAFETY: Enumerating active capture endpoints on an MTA COM thread.
-        let Ok(collection) = (unsafe {
+        let collection = match unsafe {
             self.enumerator
                 .EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)
-        }) else {
-            return;
+        } {
+            Ok(c) => c,
+            Err(e) => {
+                if is_audio_service_error(e.code()) {
+                    self.devices.clear();
+                }
+                self.needs_device_resync = true;
+                return;
+            }
         };
         // SAFETY: Valid `IMMDeviceCollection`.
         let Ok(count) = (unsafe { collection.GetCount() }) else {
+            self.needs_device_resync = true;
             return;
         };
 
         let mut live_ids = HashSet::with_capacity(count as usize);
         let mut new_device_ids = Vec::new();
+        let mut all_attached = true;
 
         for i in 0..count {
             // SAFETY: `i < count` from `GetCount()`.
             let Ok(device) = (unsafe { collection.Item(i) }) else {
+                all_attached = false;
                 continue;
             };
             // SAFETY: `GetId` allocates via `CoTaskMemAlloc`; freed by `take_co_task_mem_pwstr`.
             let Ok(raw_id) = (unsafe { device.GetId() }) else {
+                all_attached = false;
                 continue;
             };
             let id = take_co_task_mem_pwstr(raw_id);
             if id.is_empty() {
+                all_attached = false;
                 continue;
             }
             live_ids.insert(id.clone());
@@ -266,6 +335,7 @@ impl CaptureMonitor {
             let Ok(manager) =
                 (unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) })
             else {
+                all_attached = false;
                 continue;
             };
             let session_notif: IAudioSessionNotification = SessionNotificationClient {
@@ -275,6 +345,7 @@ impl CaptureMonitor {
             .into();
             // SAFETY: Registered callback is unregistered in `WatchedCaptureDevice::drop`.
             if unsafe { manager.RegisterSessionNotification(&session_notif) }.is_err() {
+                all_attached = false;
                 continue;
             }
 
@@ -285,6 +356,7 @@ impl CaptureMonitor {
                     name,
                     manager,
                     session_notif,
+                    sessions_enumerated: false,
                     sessions: HashMap::new(),
                 },
             );
@@ -292,6 +364,7 @@ impl CaptureMonitor {
         }
 
         self.devices.retain(|id, _| live_ids.contains(id));
+        self.needs_device_resync = !all_attached;
 
         // WASAPI requires `GetSessionEnumerator` after `RegisterSessionNotification`
         // to activate future `OnSessionCreated` callbacks on each device.
@@ -310,7 +383,15 @@ impl CaptureMonitor {
         let session_enum = match unsafe { watched.manager.GetSessionEnumerator() } {
             Ok(e) => e,
             Err(e) if e.code() == AUDCLNT_E_DEVICE_INVALIDATED => {
+                // Endpoint was invalidated (driver reset, HFP switch, exclusive mode); drop
+                // the stale manager and mark for re-sync so active endpoints re-attach.
                 self.devices.remove(device_id);
+                self.needs_device_resync = true;
+                return;
+            }
+            Err(e) if is_audio_service_error(e.code()) => {
+                self.devices.clear();
+                self.needs_device_resync = true;
                 return;
             }
             Err(_) => return,
@@ -320,6 +401,7 @@ impl CaptureMonitor {
         let Ok(count) = (unsafe { session_enum.GetCount() }) else {
             return;
         };
+        watched.sessions_enumerated = true;
 
         let mut live_instance_ids = HashSet::with_capacity(usize::try_from(count).unwrap_or(0));
         let mut enumeration_complete = true;
@@ -396,28 +478,35 @@ impl CaptureMonitor {
                 .sessions
                 .retain(|inst_id, _| live_instance_ids.contains(inst_id));
         } else {
-            // Avoid pruning live sessions after a partial enumeration failure; drop only expired ones.
+            // Avoid pruning live sessions after a partial enumeration failure; drop expired or dead ones.
             watched.sessions.retain(|_, session| {
                 // SAFETY: Read-only state check on a tracked session control.
-                !matches!(unsafe { session.control.GetState() }, Ok(s) if s == AudioSessionStateExpired)
+                matches!(unsafe { session.control.GetState() }, Ok(s) if s != AudioSessionStateExpired)
             });
         }
     }
 
-    /// Returns true if any tracked capture session failed `RegisterAudioSessionNotification`
-    /// and therefore needs a bounded fallback poll until registration succeeds.
-    pub fn has_unregistered_sessions(&self) -> bool {
-        self.devices
-            .values()
-            .any(|d| d.sessions.values().any(|s| s.events.is_none()))
+    /// Returns true if any endpoint or capture session failed initial setup/event registration
+    /// and therefore needs a bounded fallback retry until attachment succeeds.
+    pub fn needs_fallback_poll(&self) -> bool {
+        self.needs_device_resync
+            || self
+                .devices
+                .values()
+                .any(|d| !d.sessions_enumerated || d.sessions.values().any(|s| s.events.is_none()))
     }
 
-    /// Re-syncs devices that currently hold any session with `events: None`.
-    pub fn retry_unregistered_sessions(&mut self) {
+    /// Retries any pending device re-syncs, un-enumerated managers, or unregistered sessions.
+    pub fn retry_pending(&mut self) {
+        if self.needs_device_resync {
+            self.sync_devices();
+        }
         let ids: Vec<String> = self
             .devices
             .iter()
-            .filter(|(_, d)| d.sessions.values().any(|s| s.events.is_none()))
+            .filter(|(_, d)| {
+                !d.sessions_enumerated || d.sessions.values().any(|s| s.events.is_none())
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for id in ids {
@@ -425,10 +514,11 @@ impl CaptureMonitor {
         }
     }
 
-    /// Returns all currently active (`AudioSessionStateActive`) capture sessions across all mics.
+    /// Returns all currently active (`AudioSessionStateActive`) capture sessions across all mics,
+    /// sorted deterministically by process name and PID.
     pub fn active_sessions(&self) -> Vec<ActiveCaptureSession> {
         let mut active = Vec::new();
-        let mut proc_cache: HashMap<u32, String> = HashMap::new();
+        let mut proc_cache: HashMap<u32, ProcessInfo> = HashMap::new();
 
         for device in self.devices.values() {
             for session in device.sessions.values() {
@@ -450,14 +540,24 @@ impl CaptureMonitor {
                 if pid == 0 || pid == self.self_pid {
                     continue;
                 }
-                let process_name = proc_cache
+                let proc_info = proc_cache
                     .entry(pid)
-                    .or_insert_with(|| ProcessInfo::query(pid).display_name())
-                    .clone();
-                active.push(ActiveCaptureSession { process_name });
+                    .or_insert_with(|| ProcessInfo::query_exe_only(pid));
+                active.push(ActiveCaptureSession {
+                    pid,
+                    process_name: proc_info.display_name(),
+                    exe_name: proc_info.exe_name.clone(),
+                });
             }
         }
 
+        active.sort_by(|a, b| {
+            a.process_name
+                .to_ascii_lowercase()
+                .cmp(&b.process_name.to_ascii_lowercase())
+                .then_with(|| a.pid.cmp(&b.pid))
+        });
+        active.dedup_by(|a, b| a.pid == b.pid && a.process_name == b.process_name);
         active
     }
 
@@ -478,7 +578,7 @@ impl CaptureMonitor {
                 let pid = unsafe { session.control.GetProcessId() }.unwrap_or(0);
                 // SAFETY: Read-only system-sounds query.
                 let is_system_sounds = unsafe { session.control.IsSystemSoundsSession() } == S_OK;
-                let process_name = ProcessInfo::query(pid).display_name();
+                let process_name = ProcessInfo::query_exe_only(pid).display_name();
                 sessions.push(CaptureSessionProbe {
                     pid,
                     process_name,

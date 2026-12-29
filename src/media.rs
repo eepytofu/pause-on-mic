@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
@@ -24,13 +25,24 @@ const VOLUME_EVENT_CONTEXT: GUID = GUID::from_u128(0x6e4b_91d2_7a3f_4c18_9f52_c8
 
 const SMTC_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const SMTC_ACTION_TIMEOUT: Duration = Duration::from_millis(1500);
+const CANCEL_POLL_SLICE: Duration = Duration::from_millis(25);
 const MIN_FADEABLE_VOLUME: f32 = 0.01;
+/// Tolerance when comparing actual mixer volume against our last written value before
+/// concluding the user manually adjusted the Volume Mixer slider.
+const USER_MIXER_TOLERANCE: f32 = 0.015;
 
-/// Bounded wait for a WinRT `IAsyncOperation<T>` so a hung media app cannot freeze the worker.
+/// Bounded wait for a WinRT `IAsyncOperation<T>` so a hung media app cannot freeze the worker,
+/// aborting promptly if `cancel` is signalled during Quit / `WM_ENDSESSION`.
 fn wait_async<T: RuntimeType + Send + 'static>(
     op: &IAsyncOperation<T>,
     timeout: Duration,
+    cancel: &AtomicBool,
 ) -> Option<windows::core::Result<T>> {
+    if cancel.load(Ordering::Acquire) {
+        let _ = op.Cancel();
+        return None;
+    }
+
     let (tx, rx) = mpsc::sync_channel(1);
     if op
         .when(move |result| {
@@ -40,12 +52,23 @@ fn wait_async<T: RuntimeType + Send + 'static>(
     {
         return None;
     }
-    match rx.recv_timeout(timeout) {
-        Ok(result) => Some(result),
-        Err(_) => {
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            let _ = op.Cancel();
+            return None;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             let _ = op.Cancel();
             // Check once more in case completion raced the timeout right before `Cancel()`.
-            rx.try_recv().ok()
+            return rx.try_recv().ok();
+        }
+        match rx.recv_timeout(remaining.min(CANCEL_POLL_SLICE)) {
+            Ok(result) => return Some(result),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
         }
     }
 }
@@ -54,7 +77,8 @@ fn wait_async<T: RuntimeType + Send + 'static>(
 #[derive(Clone)]
 pub struct SmtcSessionHandle {
     pub aumid: String,
-    pub session: GlobalSystemMediaTransportControlsSession,
+    session: GlobalSystemMediaTransportControlsSession,
+    cancel: Arc<AtomicBool>,
 }
 
 impl SmtcSessionHandle {
@@ -83,17 +107,29 @@ impl SmtcSessionHandle {
     }
 
     pub fn try_pause(&self) -> bool {
+        if self.cancel.load(Ordering::Acquire) {
+            return false;
+        }
         let Ok(op) = self.session.TryPauseAsync() else {
             return false;
         };
-        matches!(wait_async(&op, SMTC_ACTION_TIMEOUT), Some(Ok(true)))
+        matches!(
+            wait_async(&op, SMTC_ACTION_TIMEOUT, &self.cancel),
+            Some(Ok(true))
+        )
     }
 
     pub fn try_play(&self) -> bool {
+        if self.cancel.load(Ordering::Acquire) {
+            return false;
+        }
         let Ok(op) = self.session.TryPlayAsync() else {
             return false;
         };
-        matches!(wait_async(&op, SMTC_ACTION_TIMEOUT), Some(Ok(true)))
+        matches!(
+            wait_async(&op, SMTC_ACTION_TIMEOUT, &self.cancel),
+            Some(Ok(true))
+        )
     }
 }
 
@@ -109,17 +145,24 @@ pub struct SmtcSessionProbe {
 /// Manages the WinRT `GlobalSystemMediaTransportControlsSessionManager` with auto-reacquire.
 pub struct SmtcController {
     manager: Option<GlobalSystemMediaTransportControlsSessionManager>,
+    cancel: Arc<AtomicBool>,
 }
 
 impl SmtcController {
-    pub fn new() -> Self {
-        Self { manager: None }
+    pub fn new(cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            manager: None,
+            cancel,
+        }
     }
 
     fn ensure_manager(&mut self) -> Option<&GlobalSystemMediaTransportControlsSessionManager> {
+        if self.cancel.load(Ordering::Acquire) {
+            return None;
+        }
         if self.manager.is_none() {
             let op = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?;
-            let mgr = wait_async(&op, SMTC_REQUEST_TIMEOUT)?.ok()?;
+            let mgr = wait_async(&op, SMTC_REQUEST_TIMEOUT, &self.cancel)?.ok()?;
             self.manager = Some(mgr);
         }
         self.manager.as_ref()
@@ -153,6 +196,7 @@ impl SmtcController {
 
     /// Returns all SMTC sessions currently in `Playing` state.
     pub fn playing_sessions(&mut self) -> Vec<SmtcSessionHandle> {
+        let cancel = Arc::clone(&self.cancel);
         self.raw_sessions()
             .into_iter()
             .filter_map(|session| {
@@ -163,7 +207,11 @@ impl SmtcController {
                     return None;
                 }
                 let aumid = session.SourceAppUserModelId().ok()?.to_string_lossy();
-                Some(SmtcSessionHandle { aumid, session })
+                Some(SmtcSessionHandle {
+                    aumid,
+                    session,
+                    cancel: Arc::clone(&cancel),
+                })
             })
             .collect()
     }
@@ -218,47 +266,106 @@ impl SmtcController {
 
 /// RAII wrapper around an attenuated WASAPI `ISimpleAudioVolume` session.
 ///
-/// Stores the true un-attenuated `original_volume` and guarantees restoration on
-/// `Drop` (including early abort, quit, or unwind) so media is never left muted.
+/// Keyed by `(endpoint_id, grouping_param)` (falling back to `instance_id` when ungrouped)
+/// so sibling streams sharing one Volume Mixer slider collapse to a single handle, preventing
+/// false user-override detection and volume ratcheting.
 pub struct RenderVolumeHandle {
+    pub group_key: String,
     pub process_name: String,
     volume: ISimpleAudioVolume,
     original_volume: f32,
+    fadeable: bool,
+    last_applied_volume: Option<f32>,
     attenuated: bool,
+    user_overridden: bool,
+    write_failed: bool,
 }
 
 impl RenderVolumeHandle {
-    /// Applies `original_volume * gain` (clamped to `0.0..=1.0`). Returns `true` on success.
+    pub fn is_fadeable(&self) -> bool {
+        self.fadeable
+    }
+
+    fn detect_user_override(&mut self) -> bool {
+        if self.user_overridden {
+            return true;
+        }
+        let Some(expected) = self.last_applied_volume else {
+            return false;
+        };
+        // SAFETY: Read-only volume query on a valid `ISimpleAudioVolume`.
+        if let Ok(actual) = unsafe { self.volume.GetMasterVolume() }
+            && (actual - expected).abs() > USER_MIXER_TOLERANCE
+        {
+            self.user_overridden = true;
+            self.attenuated = false;
+            return true;
+        }
+        false
+    }
+
+    /// Applies `original_volume * gain` (clamped to `0.0..=1.0`). Returns `true` on success
+    /// or when intentionally yielding to a user's manual Volume Mixer override.
     pub fn set_scaled(&mut self, gain: f32) -> bool {
+        if self.detect_user_override() {
+            return true;
+        }
         let target = (self.original_volume * gain.clamp(0.0, 1.0)).clamp(0.0, 1.0);
         // SAFETY: Valid `ISimpleAudioVolume` interface and valid static event-context GUID pointer.
         if unsafe { self.volume.SetMasterVolume(target, &VOLUME_EVENT_CONTEXT) }.is_ok() {
+            self.last_applied_volume = Some(target);
             self.attenuated = true;
+            self.write_failed = false;
             true
         } else {
+            self.write_failed = true;
             false
         }
     }
 
-    /// Restores the exact original volume captured before attenuation.
-    pub fn restore(&mut self) {
-        if self.attenuated {
-            // SAFETY: Valid `ISimpleAudioVolume` interface and valid static event-context GUID pointer.
-            if unsafe {
-                self.volume
-                    .SetMasterVolume(self.original_volume, &VOLUME_EVENT_CONTEXT)
-            }
-            .is_ok()
-            {
-                self.attenuated = false;
-            }
+    /// Returns true if the last volume write failed and this handle should adopt a live sibling
+    /// COM interface for the same session group when re-scanned.
+    pub fn needs_rebind(&self) -> bool {
+        self.write_failed
+    }
+
+    /// Swaps in a freshly scanned `ISimpleAudioVolume` for the same session group while
+    /// preserving the true pre-duck `original_volume` and override state.
+    pub fn rebind_backing(&mut self, mut fresh: Self) {
+        // Prevent `fresh`'s Drop from touching volume; only adopt its live COM pointer.
+        fresh.attenuated = false;
+        self.volume = fresh.volume.clone();
+        self.write_failed = false;
+    }
+
+    /// Restores the exact original volume captured before attenuation, unless the user
+    /// manually moved the slider in Volume Mixer while ducked. Returns `false` if the
+    /// COM write failed (e.g. stale sibling handle that needs rebinding).
+    pub fn restore(&mut self) -> bool {
+        if !self.attenuated || self.detect_user_override() {
+            return true;
+        }
+        // SAFETY: Valid `ISimpleAudioVolume` interface and valid static event-context GUID pointer.
+        if unsafe {
+            self.volume
+                .SetMasterVolume(self.original_volume, &VOLUME_EVENT_CONTEXT)
+        }
+        .is_ok()
+        {
+            self.attenuated = false;
+            self.last_applied_volume = None;
+            self.write_failed = false;
+            true
+        } else {
+            self.write_failed = true;
+            false
         }
     }
 }
 
 impl Drop for RenderVolumeHandle {
     fn drop(&mut self) {
-        self.restore();
+        let _ = self.restore();
     }
 }
 
@@ -275,33 +382,44 @@ pub struct RenderSessionProbe {
 }
 
 struct ScannedRenderSession {
-    instance_id: String,
+    group_key: String,
+    pid: u32,
     proc_info: ProcessInfo,
     is_active: bool,
+    fadeable: bool,
     volume: ISimpleAudioVolume,
     original_volume: f32,
 }
 
 /// Result of matching SMTC AUMIDs against active WASAPI `eRender` sessions.
-pub struct RenderVolumeMatch {
-    pub handles: Vec<RenderVolumeHandle>,
-    /// True only when every requested AUMID matched at least one render volume handle.
-    pub all_matched: bool,
+pub struct RenderVolumeMatch<V = RenderVolumeHandle> {
+    pub handles: Vec<V>,
+    /// AUMIDs that matched at least one duckable (non-mic-owning) render volume handle.
+    pub matched_aumids: HashSet<String>,
+    /// AUMIDs whose matched render process also owns an active mic stream (skip ducking to avoid
+    /// attenuating browser/in-app call audio; caller may fall back to SMTC Pause for these).
+    pub conflict_aumids: HashSet<String>,
 }
 
-/// Finds deduplicated WASAPI `eRender` volume handles matching any of the given SMTC AUMIDs.
+/// Finds deduplicated WASAPI `eRender` volume handles matching any of the given SMTC AUMIDs,
+/// excluding any render session belonging to an active capture process (`excluded_pids`/`excluded_exes`).
 ///
-/// Captures `original_volume` once per unique `session_instance_id` before any attenuation
-/// occurs, preventing volume ratcheting when multiple SMTC tabs share one browser audio session.
+/// When `include_low_volume` is `true` (used when refreshing/rebinding already-ducked handles),
+/// sessions currently attenuated below `MIN_FADEABLE_VOLUME` are still returned so existing
+/// handles stay matched and can be rebound; callers check `is_fadeable()` before attaching new ones.
 pub fn find_render_volumes_for_aumids(
     enumerator: &IMMDeviceEnumerator,
     aumids: &[String],
     prefer_active: bool,
-) -> RenderVolumeMatch {
+    excluded_pids: &HashSet<u32>,
+    excluded_exes: &HashSet<String>,
+    include_low_volume: bool,
+) -> RenderVolumeMatch<RenderVolumeHandle> {
     if aumids.is_empty() {
         return RenderVolumeMatch {
             handles: Vec::new(),
-            all_matched: true,
+            matched_aumids: HashSet::new(),
+            conflict_aumids: HashSet::new(),
         };
     }
 
@@ -309,7 +427,8 @@ pub fn find_render_volumes_for_aumids(
     if scanned.is_empty() {
         return RenderVolumeMatch {
             handles: Vec::new(),
-            all_matched: false,
+            matched_aumids: HashSet::new(),
+            conflict_aumids: HashSet::new(),
         };
     }
 
@@ -319,8 +438,9 @@ pub fn find_render_volumes_for_aumids(
         .collect();
 
     let mut chosen_indices = Vec::new();
-    let mut seen_instances = HashSet::new();
-    let mut all_matched = true;
+    let mut seen_groups = HashSet::new();
+    let mut matched_aumids = HashSet::new();
+    let mut conflict_aumids = HashSet::new();
 
     for aumid in aumids {
         let reg_exe = registry_exes.get(aumid.as_str()).and_then(|o| o.as_deref());
@@ -339,18 +459,45 @@ pub fn find_render_volumes_for_aumids(
             .collect();
 
         if matches.is_empty() {
-            all_matched = false;
             continue;
         }
 
-        let has_active = matches.iter().any(|&idx| scanned[idx].is_active);
-        for idx in matches {
+        // Check same-process mic conflicts BEFORE filtering by fadeable volume so an already-ducked
+        // browser (even attenuated below 1%) still transitions to SMTC pause instead of restoring unpaused.
+        let shares_mic_process = matches.iter().any(|&idx| {
+            let s = &scanned[idx];
+            excluded_pids.contains(&s.pid)
+                || s.proc_info
+                    .exe_name
+                    .as_deref()
+                    .is_some_and(|e| excluded_exes.contains(&e.to_ascii_lowercase()))
+        });
+        if shares_mic_process {
+            conflict_aumids.insert(aumid.clone());
+            continue;
+        }
+
+        let eligible: Vec<usize> = matches
+            .into_iter()
+            .filter(|&idx| include_low_volume || scanned[idx].fadeable)
+            .collect();
+        if eligible.is_empty() {
+            continue;
+        }
+
+        let has_active = eligible.iter().any(|&idx| scanned[idx].is_active);
+        let mut added_any = false;
+        for idx in eligible {
             if prefer_active && has_active && !scanned[idx].is_active {
                 continue;
             }
-            if seen_instances.insert(scanned[idx].instance_id.clone()) {
+            added_any = true;
+            if seen_groups.insert(scanned[idx].group_key.clone()) {
                 chosen_indices.push(idx);
             }
+        }
+        if added_any {
+            matched_aumids.insert(aumid.clone());
         }
     }
 
@@ -359,17 +506,23 @@ pub fn find_render_volumes_for_aumids(
         .map(|idx| {
             let s = &scanned[idx];
             RenderVolumeHandle {
+                group_key: s.group_key.clone(),
                 process_name: s.proc_info.display_name(),
                 volume: s.volume.clone(),
                 original_volume: s.original_volume,
+                fadeable: s.fadeable,
+                last_applied_volume: None,
                 attenuated: false,
+                user_overridden: false,
+                write_failed: false,
             }
         })
         .collect();
 
     RenderVolumeMatch {
         handles,
-        all_matched,
+        matched_aumids,
+        conflict_aumids,
     }
 }
 
@@ -392,6 +545,10 @@ fn scan_render_sessions(enumerator: &IMMDeviceEnumerator) -> Vec<ScannedRenderSe
         let Ok(device) = (unsafe { collection.Item(d) }) else {
             continue;
         };
+        // SAFETY: `GetId` allocates via `CoTaskMemAlloc`.
+        let device_id = unsafe { device.GetId() }
+            .map(take_co_task_mem_pwstr)
+            .unwrap_or_default();
         // SAFETY: Activating `IAudioSessionManager2` on an active render device.
         let Ok(manager) = (unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) })
         else {
@@ -439,16 +596,11 @@ fn scan_render_sessions(enumerator: &IMMDeviceEnumerator) -> Vec<ScannedRenderSe
             let muted = unsafe { volume.GetMute() }
                 .map(|b| b.as_bool())
                 .unwrap_or(false);
-            if muted {
-                continue;
-            }
             // SAFETY: Reading current master volume.
             let Ok(original_volume) = (unsafe { volume.GetMasterVolume() }) else {
                 continue;
             };
-            if original_volume <= MIN_FADEABLE_VOLUME {
-                continue;
-            }
+            let fadeable = !muted && original_volume > MIN_FADEABLE_VOLUME;
             // SAFETY: `GetSessionInstanceIdentifier` allocates via `CoTaskMemAlloc`.
             let Ok(raw_inst) = (unsafe { control2.GetSessionInstanceIdentifier() }) else {
                 continue;
@@ -457,6 +609,15 @@ fn scan_render_sessions(enumerator: &IMMDeviceEnumerator) -> Vec<ScannedRenderSe
             if instance_id.is_empty() {
                 continue;
             }
+            // Group sessions sharing a WASAPI GroupingParam on the same endpoint into one handle
+            // because `Audiosrv` backs them with a single shared Volume Mixer scalar.
+            // SAFETY: Read-only grouping parameter query on a live `IAudioSessionControl2`.
+            let group_key = match unsafe { control2.GetGroupingParam() } {
+                Ok(g) if g != GUID::zeroed() && !device_id.is_empty() => {
+                    format!("{device_id}|group:{g:?}")
+                }
+                _ => instance_id,
+            };
 
             let proc_info = proc_cache
                 .entry(pid)
@@ -464,9 +625,11 @@ fn scan_render_sessions(enumerator: &IMMDeviceEnumerator) -> Vec<ScannedRenderSe
                 .clone();
 
             out.push(ScannedRenderSession {
-                instance_id,
+                group_key,
+                pid,
                 proc_info,
                 is_active: state == AudioSessionStateActive,
+                fadeable,
                 volume,
                 original_volume: original_volume.clamp(0.0, 1.0),
             });
@@ -578,10 +741,15 @@ pub fn aumid_matches_process(
     }
 
     // 1. Exact packaged/MSIX AUMID match (UWP/Store apps like Apple Music, Media Player, Store Spotify).
-    if let Some(pa) = proc_aumid
-        && pa.eq_ignore_ascii_case(smtc)
-    {
-        return true;
+    if let Some(pa) = proc_aumid {
+        if pa.eq_ignore_ascii_case(smtc) {
+            return true;
+        }
+        // If both sides carry packaged `PackageFamily!AppId` identities and differ, never fall
+        // through to weaker exe/substring heuristics.
+        if smtc.contains('!') {
+            return false;
+        }
     }
 
     let Some(exe) = exe_name.map(str::trim).filter(|e| !e.is_empty()) else {
@@ -590,7 +758,7 @@ pub fn aumid_matches_process(
     let exe_lower = exe.to_ascii_lowercase();
     let exe_stem = exe_lower.strip_suffix(".exe").unwrap_or(&exe_lower);
 
-    // 2. Registry AppUserModelId IconUri resolution (Firefox, LibreWolf, Electron toast AUMIDs).
+    // 2. Registry AppUserModelId IconUri/IconResource resolution (Firefox, LibreWolf, Electron toast AUMIDs).
     if let Some(reg) = registry_exe
         && reg.eq_ignore_ascii_case(&exe_lower)
     {
@@ -605,16 +773,19 @@ pub fn aumid_matches_process(
 
     // 4. `PackageFamily!AppId` fallback when process lacked GetApplicationUserModelId.
     if let Some((family, app_id)) = smtc.split_once('!') {
-        if app_id.eq_ignore_ascii_case(exe_stem) || app_id.eq_ignore_ascii_case(&exe_lower) {
+        if !app_id.eq_ignore_ascii_case("app")
+            && (app_id.eq_ignore_ascii_case(exe_stem) || app_id.eq_ignore_ascii_case(&exe_lower))
+        {
             return true;
         }
         let family_prefix = family.split('_').next().unwrap_or(family);
         if family_prefix
             .split('.')
-            .any(|part| part.eq_ignore_ascii_case(exe_stem) && part.len() >= 4)
+            .any(|part| is_distinctive_segment(part) && part.eq_ignore_ascii_case(exe_stem))
         {
             return true;
         }
+        return false;
     }
 
     // 5. Known browser / player short AUMIDs (e.g. `MSEdge`, `Chrome`, `Chrome.ABCDEF`, `Brave`).
@@ -645,5 +816,39 @@ pub fn aumid_matches_process(
         return true;
     }
 
+    // 6. Reverse-DNS / Squirrel / Electron AUMIDs (e.g. `com.squirrel.TIDAL.TIDAL`,
+    // `com.github.th-ch.youtube-music`, `sh.cider.cider`).
+    if smtc_lower.contains('.') {
+        let exe_compact = strip_separators(exe_stem);
+        for segment in smtc_lower.split('.') {
+            if !is_distinctive_segment(segment) {
+                continue;
+            }
+            if segment == exe_stem {
+                return true;
+            }
+            let seg_compact = strip_separators(segment);
+            if seg_compact.len() >= 3 && seg_compact == exe_compact {
+                return true;
+            }
+        }
+    }
+
     false
+}
+
+fn is_distinctive_segment(seg: &str) -> bool {
+    if seg.len() < 3 {
+        return false;
+    }
+    !matches!(
+        seg.to_ascii_lowercase().as_str(),
+        "com" | "org" | "net" | "app" | "win" | "exe" | "inc" | "squirrel" | "github" | "electron"
+    )
+}
+
+fn strip_separators(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(c, '-' | '_' | ' '))
+        .collect()
 }
