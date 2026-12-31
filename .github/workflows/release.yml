@@ -11,33 +11,23 @@ permissions:
 
 jobs:
   build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: windows-latest
-            target: x86_64-pc-windows-msvc
-            asset: pause-on-mic-x64.exe
-          - runner: windows-11-arm
-            target: aarch64-pc-windows-msvc
-            asset: pause-on-mic-arm64.exe
-    runs-on: ${{ matrix.runner }}
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --target ${{ matrix.target }}
-      - run: cargo build --release --target ${{ matrix.target }}
+      - run: cargo test --target x86_64-pc-windows-msvc
+      - run: cargo build --release --target x86_64-pc-windows-msvc
       - shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/pause-on-mic.exe" "dist/${{ matrix.asset }}"
+          Copy-Item "target/x86_64-pc-windows-msvc/release/pause-on-mic.exe" "dist/pause-on-mic-x64.exe"
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.asset }}
-          path: dist/${{ matrix.asset }}
+          name: pause-on-mic-x64.exe
+          path: dist/pause-on-mic-x64.exe
           if-no-files-found: error
 
   publish:
@@ -51,7 +41,7 @@ jobs:
           merge-multiple: true
       - name: Generate checksums
         working-directory: dist
-        run: sha256sum pause-on-mic-*.exe > SHA256SUMS.txt
+        run: sha256sum pause-on-mic-x64.exe > SHA256SUMS.txt
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -59,8 +49,6 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" \
             dist/pause-on-mic-x64.exe \
-            dist/pause-on-mic-arm64.exe \
             dist/SHA256SUMS.txt \
             --title "$GITHUB_REF_NAME" \
-            --notes "Note: \`pause-on-mic-arm64.exe\` is built natively in CI and hasn't been tested on ARM64 hardware yet." \
             --generate-notes
